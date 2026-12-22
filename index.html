@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Robot Hello</title>
+<style>
+body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:16px;max-width:480px}
+video{width:100%;border-radius:12px;background:#000}
+input,button{font-size:17px;padding:12px;margin:6px 0;width:100%;box-sizing:border-box;border-radius:8px;border:0}
+button{background:#2e7d32;color:#fff}
+button:disabled{opacity:.4}
+#status{font-size:20px;text-align:center;min-height:28px}
+</style>
+</head>
+<body>
+<h2>Robot Hello</h2>
+<video id="video" autoplay muted playsinline></video>
+<p id="status">Start dabayein</p>
+<button id="start">Start robot</button>
+<input id="name" placeholder="Naam likhein ya mic se bolein">
+<button id="mic">Mic se naam bolein</button>
+<button id="save" disabled>Is chehre ko save karein</button>
+<button id="clear">Sab saved chehre hatayein</button>
+
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
+<script>
+const MODELS = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/";
+const $ = id => document.getElementById(id);
+const say = text => { $("status").textContent = text; };
+
+let people = {};
+try { people = JSON.parse(localStorage.getItem("people") || "{}"); } catch (e) {}
+const lastHello = {};
+let candidate = "", count = 0, busy = false;
+
+function speak(text) {
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = "en-IN";
+  speechSynthesis.speak(u);
+}
+
+function detect() {
+  return faceapi
+    .detectAllFaces($("video"), new faceapi.TinyFaceDetectorOptions())
+    .withFaceLandmarks()
+    .withFaceDescriptors();
+}
+
+function identify(descriptor) {
+  let best = "", distance = 0.5;
+  for (const [name, list] of Object.entries(people)) {
+    for (const saved of list) {
+      const d = faceapi.euclideanDistance(descriptor, saved);
+      if (d < distance) { best = name; distance = d; }
+    }
+  }
+  return best;
+}
+
+async function loop() {
+  if (!busy) {
+    try {
+      const faces = await detect();
+      const name = faces.length ? identify(faces[0].descriptor) : "";
+      count = name && name === candidate ? count + 1 : 1;
+      candidate = name;
+      say(name ? name : faces.length ? "Anjaan chehra" : "Koi nahi dikh raha");
+      if (name && count >= 3 && Date.now() - (lastHello[name] || 0) > 60000) {
+        lastHello[name] = Date.now();
+        speak("Hello Sir, " + name);
+      }
+    } catch (e) { say("Error: " + e.message); }
+  }
+  setTimeout(loop, 500);
+}
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  speak("Robot start");
+  say("Load ho raha hai...");
+  try {
+    $("video").srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } });
+    await $("video").play();
+    await Promise.all([
+      faceapi.nets.tinyFaceDetector.loadFromUri(MODELS),
+      faceapi.nets.faceLandmark68Net.loadFromUri(MODELS),
+      faceapi.nets.faceRecognitionNet.loadFromUri(MODELS)
+    ]);
+    $("save").disabled = false;
+    loop();
+  } catch (e) {
+    say("Start nahi hua: " + e.message);
+    $("start").disabled = false;
+  }
+};
+
+$("save").onclick = async () => {
+  const name = $("name").value.trim();
+  if (!name) return say("Pehle naam likhein");
+  busy = true;
+  $("save").disabled = true;
+  const list = [];
+  for (let i = 0; i < 10 && list.length < 5; i++) {
+    say("Seedha camera mein dekhein... " + list.length + "/5");
+    const faces = await detect();
+    if (faces.length === 1) list.push(Array.from(faces[0].descriptor));
+    await new Promise(r => setTimeout(r, 600));
+  }
+  if (list.length === 5) {
+    people[name] = list;
+    try {
+      localStorage.setItem("people", JSON.stringify(people));
+      say(name + " save ho gaya");
+    } catch (e) { say("Phone mein save nahi ho paya"); }
+  } else {
+    say("Sirf ek chehra saamne rakhein, phir dobara karein");
+  }
+  setTimeout(() => { busy = false; $("save").disabled = false; }, 2000);
+};
+
+$("mic").onclick = () => {
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Recognition) return say("Is browser mein mic typing nahi chalti");
+  const r = new Recognition();
+  r.lang = "en-IN";
+  r.onresult = e => { $("name").value = e.results[0][0].transcript; };
+  r.onerror = () => say("Mic nahi chala. Naam type karein");
+  r.start();
+};
+
+$("clear").onclick = () => {
+  if (!confirm("Sab saved chehre hata dein?")) return;
+  people = {};
+  try { localStorage.removeItem("people"); } catch (e) {}
+  say("Hata diye");
+};
+</script>
+</body>
+</html>
