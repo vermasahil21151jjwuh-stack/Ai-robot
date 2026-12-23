@@ -1,0 +1,351 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: App ki files banao
+        run: |
+          mkdir -p app/src/main/java/com/robot/hello app/src/main/assets/model
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "RobotHello"
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.robot.hello'
+              compileSdk 34
+              defaultConfig { applicationId 'com.robot.hello'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.CAMERA"/>
+              <uses-feature android:name="android.hardware.camera" android:required="false"/>
+              <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
+              <application android:label="Robot Hello" android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/robot/hello/MainActivity.java <<'EOF'
+          package com.robot.hello;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.speech.RecognizerIntent;
+          import android.speech.tts.TextToSpeech;
+          import android.view.WindowManager;
+          import android.webkit.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import org.json.JSONObject;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private TextToSpeech tts;
+              private ValueCallback<Uri[]> files;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  tts = new TextToSpeech(this, s -> { if (s == TextToSpeech.SUCCESS) tts.setLanguage(new Locale("en", "IN")); });
+                  web = new WebView(this);
+                  WebSettings st = web.getSettings();
+                  st.setJavaScriptEnabled(true);
+                  st.setDomStorageEnabled(true);
+                  st.setMediaPlaybackRequiresUserGesture(false);
+                  web.addJavascriptInterface(this, "Android");
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          Uri u = r.getUrl();
+                          if (!"app.local".equals(u.getHost())) return null;
+                          String path = u.getPath().substring(1);
+                          try {
+                              if (path.equals("cam")) {
+                                  HttpURLConnection c = (HttpURLConnection) new URL("http://" + u.getQueryParameter("ip") + "/capture").openConnection();
+                                  c.setConnectTimeout(4000);
+                                  c.setReadTimeout(4000);
+                                  return new WebResourceResponse("image/jpeg", null, c.getInputStream());
+                              }
+                              String type = path.endsWith(".html") ? "text/html" : path.endsWith(".js") ? "application/javascript"
+                                  : path.endsWith(".json") ? "application/json" : "application/octet-stream";
+                              return new WebResourceResponse(type, null, getAssets().open(path));
+                          } catch (Exception e) {
+                              return new WebResourceResponse("text/plain", "utf-8", 404, "Not found",
+                                  new HashMap<>(), new ByteArrayInputStream(new byte[0]));
+                          }
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(PermissionRequest r) {
+                          runOnUiThread(() -> r.grant(r.getResources()));
+                      }
+                      @Override
+                      public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (files != null) files.onReceiveValue(null);
+                          files = cb;
+                          Intent i = new Intent(Intent.ACTION_GET_CONTENT).setType("image/*")
+                              .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                          startActivityForResult(i, 1);
+                          return true;
+                      }
+                  });
+                  setContentView(web);
+                  requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+                  web.loadUrl("https://app.local/index.html");
+              }
+
+              @JavascriptInterface
+              public void speak(String text) { tts.speak(text, TextToSpeech.QUEUE_ADD, null, "hello"); }
+
+              @JavascriptInterface
+              public void listen() {
+                  runOnUiThread(() -> {
+                      try {
+                          startActivityForResult(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                              .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                              .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN"), 2);
+                      } catch (Exception e) {
+                          web.evaluateJavascript("say('Mic nahi chala, naam type karein')", null);
+                      }
+                  });
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (req == 1 && files != null) {
+                      Uri[] out = null;
+                      if (res == RESULT_OK && data != null) {
+                          if (data.getClipData() != null) {
+                              out = new Uri[data.getClipData().getItemCount()];
+                              for (int i = 0; i < out.length; i++) out[i] = data.getClipData().getItemAt(i).getUri();
+                          } else if (data.getData() != null) out = new Uri[]{data.getData()};
+                      }
+                      files.onReceiveValue(out);
+                      files = null;
+                  }
+                  if (req == 2 && res == RESULT_OK && data != null) {
+                      ArrayList<String> words = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                      if (words != null && !words.isEmpty())
+                          web.evaluateJavascript("document.getElementById('name').value=" + JSONObject.quote(words.get(0)), null);
+                  }
+              }
+
+              @Override
+              protected void onDestroy() { tts.shutdown(); web.destroy(); super.onDestroy(); }
+          }
+          EOF
+
+          cat > app/src/main/assets/index.html <<'EOF'
+          <!doctype html>
+          <html lang="hi">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:16px}
+          canvas{width:100%;border-radius:12px;background:#000}
+          input,select,button{font-size:17px;padding:12px;margin:6px 0;width:100%;box-sizing:border-box;border-radius:8px;border:0}
+          button{background:#2e7d32;color:#fff}
+          button:disabled{opacity:.4}
+          #status{font-size:20px;text-align:center;min-height:28px}
+          </style>
+          </head>
+          <body>
+          <h2>Robot Hello</h2>
+          <canvas id="view" width="320" height="240"></canvas>
+          <video id="video" autoplay muted playsinline style="position:fixed;width:1px;height:1px;opacity:0"></video>
+          <p id="status">Start dabayein</p>
+          <select id="source"><option value="wifi">Wi-Fi camera (ESP32-CAM)</option><option value="phone">Phone camera</option></select>
+          <input id="ip" placeholder="Camera IP">
+          <button id="start" disabled>Start robot</button>
+          <input id="name" placeholder="Naam">
+          <button id="mic">Mic se naam bolein</button>
+          <button id="save" disabled>Camera se chehra save karein</button>
+          <p>Ya gallery se photo jodein:</p>
+          <input id="photos" type="file" accept="image/*" multiple disabled>
+          <p id="list"></p>
+          <button id="remove">Is naam ko hatayein</button>
+          <button id="clear">Sab hatayein</button>
+
+          <script src="face-api.js"></script>
+          <script>
+          const $ = id => document.getElementById(id);
+          const say = t => { $("status").textContent = t; };
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          let people = {};
+          try { people = JSON.parse(localStorage.getItem("people") || "{}"); } catch (e) {}
+          $("ip").value = localStorage.getItem("ip") || "192.168.4.1";
+          const lastHello = {};
+          let candidate = "", count = 0, busy = false, running = false;
+
+          const showList = () => { $("list").textContent = "Saved: " + (Object.keys(people).join(", ") || "koi nahi"); };
+          const store = () => { localStorage.setItem("people", JSON.stringify(people)); showList(); };
+          showList();
+
+          async function grab() {
+            const c = $("view");
+            let src;
+            if ($("source").value === "phone") src = $("video");
+            else {
+              src = new Image();
+              src.src = "/cam?ip=" + encodeURIComponent($("ip").value.trim()) + "&t=" + Date.now();
+              try { await src.decode(); } catch (e) { throw new Error("Camera se photo nahi aayi. Wi-Fi aur IP check karein"); }
+            }
+            c.width = src.videoWidth || src.naturalWidth || 320;
+            c.height = src.videoHeight || src.naturalHeight || 240;
+            c.getContext("2d").drawImage(src, 0, 0, c.width, c.height);
+            return c;
+          }
+
+          const detect = img => faceapi.detectAllFaces(img, new faceapi.TinyFaceDetectorOptions())
+            .withFaceLandmarks().withFaceDescriptors();
+
+          function identify(d) {
+            let best = "", distance = 0.5;
+            for (const [name, list] of Object.entries(people))
+              for (const saved of list) {
+                const x = faceapi.euclideanDistance(d, saved);
+                if (x < distance) { best = name; distance = x; }
+              }
+            return best;
+          }
+
+          async function loop() {
+            if (!busy) {
+              try {
+                const faces = await detect(await grab());
+                const name = faces.length ? identify(faces[0].descriptor) : "";
+                count = name && name === candidate ? count + 1 : 1;
+                candidate = name;
+                if (!busy) say(name || (faces.length ? "Anjaan chehra" : "Koi nahi dikh raha"));
+                if (name && count >= 3 && Date.now() - (lastHello[name] || 0) > 60000) {
+                  lastHello[name] = Date.now();
+                  Android.speak("Hello Sir, " + name);
+                }
+              } catch (e) { say(e.message); }
+            }
+            setTimeout(loop, 500);
+          }
+
+          $("start").onclick = async () => {
+            $("start").disabled = true;
+            try {
+              localStorage.setItem("ip", $("ip").value.trim());
+              if ($("source").value === "phone") {
+                $("video").srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } });
+                await $("video").play();
+              }
+              $("source").disabled = true;
+              $("save").disabled = false;
+              Android.speak("Robot start");
+              if (!running) { running = true; loop(); }
+            } catch (e) { say("Start nahi hua: " + e.message); $("start").disabled = false; }
+          };
+
+          $("save").onclick = async () => {
+            const name = $("name").value.trim();
+            if (!name) return say("Pehle naam likhein");
+            busy = true;
+            $("save").disabled = true;
+            const list = [];
+            for (let i = 0; i < 10 && list.length < 5; i++) {
+              say("Camera mein dekhein... " + list.length + "/5");
+              try {
+                const faces = await detect(await grab());
+                if (faces.length === 1) list.push(Array.from(faces[0].descriptor));
+              } catch (e) { say(e.message); }
+              await sleep(600);
+            }
+            if (list.length === 5) { people[name] = (people[name] || []).concat(list); store(); say(name + " save ho gaya"); }
+            else say("Sirf ek chehra saamne rakhein, dobara karein");
+            await sleep(2000);
+            busy = false;
+            $("save").disabled = false;
+          };
+
+          $("photos").onchange = async () => {
+            const name = $("name").value.trim();
+            if (!name) { $("photos").value = ""; return say("Pehle naam likhein, phir photo chunein"); }
+            busy = true;
+            let added = 0;
+            const total = $("photos").files.length;
+            for (const file of $("photos").files) {
+              try {
+                say("Photo padh rahe hain...");
+                const img = await faceapi.bufferToImage(file);
+                const faces = await detect(img);
+                if (faces.length === 1) { (people[name] = people[name] || []).push(Array.from(faces[0].descriptor)); added++; }
+              } catch (e) {}
+            }
+            if (added) store();
+            say(added + "/" + total + " photo judi (har photo mein ek hi chehra ho)");
+            $("photos").value = "";
+            await sleep(3000);
+            busy = false;
+          };
+
+          $("mic").onclick = () => Android.listen();
+          $("remove").onclick = () => {
+            const name = $("name").value.trim();
+            if (!people[name]) return say("Ye naam saved nahi hai");
+            if (confirm(name + " ko hata dein?")) { delete people[name]; store(); say("Hata diya"); }
+          };
+          $("clear").onclick = () => { if (confirm("Sab hata dein?")) { people = {}; store(); say("Hata diye"); } };
+
+          (async () => {
+            say("Load ho raha hai...");
+            try {
+              await Promise.all([faceapi.nets.tinyFaceDetector, faceapi.nets.faceLandmark68Net, faceapi.nets.faceRecognitionNet]
+                .map(n => n.loadFromUri("/model")));
+              $("start").disabled = false;
+              $("photos").disabled = false;
+              say("Start dabayein");
+            } catch (e) { say("Load nahi hua: " + e.message); }
+          })();
+          </script>
+          </body>
+          </html>
+          EOF
+
+          npm pack @vladmandic/face-api@1.7.15
+          tar -xzf vladmandic-face-api-1.7.15.tgz
+          cp package/dist/face-api.js app/src/main/assets/
+          cp package/model/* app/src/main/assets/model/
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RobotHello-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
